@@ -24,6 +24,10 @@ pub(crate) fn local_demo_otlp_json() -> Vec<u8> {
                 attribute("gen_ai.operation.name", "invoke_agent"),
                 attribute("agent.name", "checkout-agent"),
                 attribute("gen_ai.conversation.id", &format!("demo-session-{run}")),
+                attribute(
+                    "input.value",
+                    "Find an in-stock item, add it to checkout, and verify the order state.",
+                ),
                 attribute("agent.final.status", "failed"),
             ],
             "status": { "code": 2, "message": "checkout remained unresolved" }
@@ -135,6 +139,25 @@ pub(crate) fn local_demo_otlp_json() -> Vec<u8> {
                 attribute("agent.name", "verifier"),
                 attribute("gen_ai.operation.name", "verify"),
                 bool_attribute("verifier.objective.resolved", false),
+                attribute(
+                    "output.value",
+                    "Post-action verification found the checkout unchanged; the requested mutation was not applied.",
+                ),
+                attribute(
+                    "perseval.evidence.proof.id",
+                    &format!("demo-checkout-verifier-{run}"),
+                ),
+                attribute(
+                    "perseval.evidence.proof.kind",
+                    "post_action_state_verification",
+                ),
+                attribute(
+                    "perseval.evidence.proof.artifact_sha256",
+                    "sha256:4dc44f5f802b0f56f05ad3f64e4b3a959009027175b2d61f82d90ae807b2c6d1",
+                ),
+                attribute("perseval.evidence.proof.producer_kind", "agent"),
+                attribute("perseval.evidence.proof.producer_identity", "verifier"),
+                attribute("perseval.evidence.proof.producer_version", "demo-v1"),
             ],
             "status": { "code": 1 }
         }));

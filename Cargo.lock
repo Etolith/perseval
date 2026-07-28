@@ -7882,7 +7882,7 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 [[package]]
 name = "traceeval-contracts"
 version = "0.1.0"
-source = "git+https://github.com/Etolith/traces-to-evals?rev=8de35f2d39b07a8cb3766990c0f21022f96515b5#8de35f2d39b07a8cb3766990c0f21022f96515b5"
+source = "git+https://github.com/Etolith/traces-to-evals?rev=68637e5fbae997997a0a1e161b73b5ccd623339c#68637e5fbae997997a0a1e161b73b5ccd623339c"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -7895,7 +7895,7 @@ dependencies = [
 [[package]]
 name = "traces-to-evals"
 version = "0.1.0"
-source = "git+https://github.com/Etolith/traces-to-evals?rev=8de35f2d39b07a8cb3766990c0f21022f96515b5#8de35f2d39b07a8cb3766990c0f21022f96515b5"
+source = "git+https://github.com/Etolith/traces-to-evals?rev=68637e5fbae997997a0a1e161b73b5ccd623339c#68637e5fbae997997a0a1e161b73b5ccd623339c"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -137,6 +137,7 @@ impl LiveTraceService {
             included_field_ids,
         };
         let projector = TaskCompletionProjectorV1 {
+            projector_version: traces_to_evals::TASK_COMPLETION_PROJECTOR_VERSION.into(),
             content_policy: draft.content_policy,
             max_tool_observations: 256,
             max_summary_bytes: 4_096,
@@ -1382,6 +1383,8 @@ mod tests {
             runtime_version: "perseval.task_completion_onnx.v1".into(),
             calibration_version: "candidate-calibration-v1".into(),
             threshold_complete: 0.53,
+            certification_scope: None,
+            unseen_source_certified: false,
         };
 
         let implementation = task_completion_implementation(&draft, Some(&model));

@@ -328,6 +328,7 @@ fn task_completion_release(
     context_release_id: &str,
 ) -> (EvaluatorReleaseSpecV1, TaskCompletionReleaseConfigV1) {
     let projector = TaskCompletionProjectorV1 {
+        projector_version: traces_to_evals::TASK_COMPLETION_PROJECTOR_VERSION.into(),
         content_policy: TaskCompletionContentPolicyV1::PreRedactedSummaries,
         max_tool_observations: 32,
         max_summary_bytes: 2_048,
@@ -3110,6 +3111,7 @@ fn clean_v4_pv02_task_completion_certification() {
         ]),
     };
     let projector = TaskCompletionProjectorV1 {
+        projector_version: traces_to_evals::TASK_COMPLETION_PROJECTOR_VERSION.into(),
         content_policy: TaskCompletionContentPolicyV1::PreRedactedSummaries,
         max_tool_observations: 256,
         max_summary_bytes: 4_096,

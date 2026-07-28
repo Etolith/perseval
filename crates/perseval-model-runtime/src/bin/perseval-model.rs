@@ -4,7 +4,11 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
-use perseval_model_runtime::{TaskCompletionOnnxRuntime, load_parity_fixture, verify_artifact};
+use perseval_model_runtime::{
+    TASK_COMPLETION_MODEL_MANIFEST_SCHEMA_VERSION, TERMINAL_PROOF_MODEL_MANIFEST_SCHEMA_VERSION,
+    TaskCompletionOnnxRuntime, TerminalProofOnnxRuntime, load_parity_fixture,
+    load_terminal_proof_parity_fixture, verify_supported_artifact,
+};
 use serde::Serialize;
 use traceeval_contracts::{CompactTaskCompletionProjectionV1, TaskCompletionTrainingRecordV1};
 
@@ -31,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .next()
                 .ok_or_else(|| "verify requires an artifact directory".to_string())?;
             ensure_no_more_args(args, &program)?;
-            let (_, report) = verify_artifact(Path::new(&directory))?;
+            let report = verify_supported_artifact(Path::new(&directory))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
@@ -41,11 +45,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| "parity requires an artifact directory".to_string())?;
             ensure_no_more_args(args, &program)?;
             let directory = Path::new(&directory);
-            let mut runtime = TaskCompletionOnnxRuntime::load(directory)?;
-            let fixture = load_parity_fixture(directory, runtime.manifest())?;
-            let report = runtime.run_parity(&fixture)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(())
+            run_parity(directory)
         }
         "training-records" => {
             let input = args
@@ -58,6 +58,31 @@ fn main() -> Result<(), Box<dyn Error>> {
             convert_training_records(Path::new(&input), Path::new(&output))
         }
         _ => Err(format!("unknown command {command:?}\n{}", usage(&program)).into()),
+    }
+}
+
+fn run_parity(directory: &Path) -> Result<(), Box<dyn Error>> {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.join("manifest.json"))?)?;
+    match manifest
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(TASK_COMPLETION_MODEL_MANIFEST_SCHEMA_VERSION) => {
+            let mut runtime = TaskCompletionOnnxRuntime::load(directory)?;
+            let fixture = load_parity_fixture(directory, runtime.manifest())?;
+            let report = runtime.run_parity(&fixture)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Some(TERMINAL_PROOF_MODEL_MANIFEST_SCHEMA_VERSION) => {
+            let mut runtime = TerminalProofOnnxRuntime::load(directory)?;
+            let fixture = load_terminal_proof_parity_fixture(directory, runtime.manifest())?;
+            let report = runtime.run_parity(&fixture)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        _ => Err("unsupported local model manifest schema".into()),
     }
 }
 

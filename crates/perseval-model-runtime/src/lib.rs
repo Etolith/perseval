@@ -15,6 +15,17 @@ use traceeval_contracts::{
     TaskCompletionEvidenceFeatureRecordV1,
 };
 
+mod terminal_proof;
+
+pub use terminal_proof::{
+    TERMINAL_PROOF_INPUT_SCHEMA_VERSION, TERMINAL_PROOF_MODEL_MANIFEST_SCHEMA_VERSION,
+    TERMINAL_PROOF_ONNX_RUNTIME_VERSION, TerminalProofArtifactVerificationV1,
+    TerminalProofCalibrationV1, TerminalProofDecisionV1, TerminalProofLabelV1,
+    TerminalProofModelManifestV1, TerminalProofOnnxRuntime, TerminalProofParityFixtureV1,
+    TerminalProofParityReportV1, load_terminal_proof_manifest, load_terminal_proof_parity_fixture,
+    verify_terminal_proof_artifact,
+};
+
 pub const TASK_COMPLETION_MODEL_MANIFEST_SCHEMA_VERSION: &str =
     "perseval.task_completion_model_manifest.v1";
 pub const TASK_COMPLETION_PARITY_FIXTURE_SCHEMA_VERSION: &str =
@@ -125,6 +136,22 @@ pub struct ArtifactVerificationReportV1 {
     pub parity_path: PathBuf,
     pub tokenizer_path: Option<PathBuf>,
     pub verified_files: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "artifact_kind", rename_all = "snake_case")]
+pub enum SupportedArtifactVerificationV1 {
+    Structured(ArtifactVerificationReportV1),
+    TerminalProof(TerminalProofArtifactVerificationV1),
+}
+
+impl SupportedArtifactVerificationV1 {
+    pub fn model_id(&self) -> &str {
+        match self {
+            Self::Structured(report) => &report.model_id,
+            Self::TerminalProof(report) => &report.model_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -501,6 +528,23 @@ pub fn verify_artifact(
     Ok((manifest, report))
 }
 
+pub fn verify_supported_artifact(artifact_dir: &Path) -> Result<SupportedArtifactVerificationV1> {
+    let manifest_path = resolved_artifact_path(artifact_dir, Path::new("manifest.json"))?;
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(manifest_path)?)?;
+    match value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(TASK_COMPLETION_MODEL_MANIFEST_SCHEMA_VERSION) => verify_artifact(artifact_dir)
+            .map(|(_, report)| SupportedArtifactVerificationV1::Structured(report)),
+        Some(TERMINAL_PROOF_MODEL_MANIFEST_SCHEMA_VERSION) => {
+            verify_terminal_proof_artifact(artifact_dir)
+                .map(|(_, _, report)| SupportedArtifactVerificationV1::TerminalProof(report))
+        }
+        _ => Err(invalid("unsupported local model manifest schema")),
+    }
+}
+
 fn validate_manifest(manifest: &TaskCompletionModelManifestV1) -> Result<()> {
     if manifest.schema_version != TASK_COMPLETION_MODEL_MANIFEST_SCHEMA_VERSION {
         return Err(invalid("unsupported model manifest schema"));
@@ -612,7 +656,7 @@ fn validate_calibration(calibration: &CalibrationManifestV1) -> Result<()> {
     Ok(())
 }
 
-fn validate_tensor_specs(specs: &[TensorSpecV1], kind: &str) -> Result<()> {
+pub(crate) fn validate_tensor_specs(specs: &[TensorSpecV1], kind: &str) -> Result<()> {
     if specs.is_empty() {
         return Err(invalid(format!("manifest requires at least one {kind}")));
     }
@@ -637,17 +681,24 @@ fn validate_tensor_specs(specs: &[TensorSpecV1], kind: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_session_contract(
+pub(crate) fn validate_session_contract(
     session: &Session,
     manifest: &TaskCompletionModelManifestV1,
+) -> Result<()> {
+    validate_tensor_session_contract(session, &manifest.inputs, &manifest.outputs)
+}
+
+pub(crate) fn validate_tensor_session_contract(
+    session: &Session,
+    inputs: &[TensorSpecV1],
+    outputs: &[TensorSpecV1],
 ) -> Result<()> {
     let session_inputs = session
         .inputs()
         .iter()
         .map(|input| input.name())
         .collect::<BTreeSet<_>>();
-    let manifest_inputs = manifest
-        .inputs
+    let manifest_inputs = inputs
         .iter()
         .map(|input| input.name.as_str())
         .collect::<BTreeSet<_>>();
@@ -659,8 +710,7 @@ fn validate_session_contract(
         .iter()
         .map(|output| output.name())
         .collect::<BTreeSet<_>>();
-    let manifest_outputs = manifest
-        .outputs
+    let manifest_outputs = outputs
         .iter()
         .map(|output| output.name.as_str())
         .collect::<BTreeSet<_>>();
@@ -670,7 +720,7 @@ fn validate_session_contract(
     Ok(())
 }
 
-fn validate_inputs(inputs: &[TensorFixtureV1], specs: &[TensorSpecV1]) -> Result<()> {
+pub(crate) fn validate_inputs(inputs: &[TensorFixtureV1], specs: &[TensorSpecV1]) -> Result<()> {
     if inputs.len() != specs.len() {
         return Err(invalid("input tensor count does not match the manifest"));
     }
@@ -731,7 +781,7 @@ fn validate_outputs(outputs: &[ExpectedTensorV1], specs: &[TensorSpecV1]) -> Res
     Ok(())
 }
 
-fn tensor_input(
+pub(crate) fn tensor_input(
     input: &TensorFixtureV1,
 ) -> Result<(Cow<'static, str>, SessionInputValue<'static>)> {
     let shape = input
@@ -807,7 +857,11 @@ fn validate_parity_fixture(
     Ok(())
 }
 
-fn validate_shape(shape: &[usize], expected: &[Option<usize>], name: &str) -> Result<()> {
+pub(crate) fn validate_shape(
+    shape: &[usize],
+    expected: &[Option<usize>],
+    name: &str,
+) -> Result<()> {
     if shape.len() != expected.len()
         || shape.iter().zip(expected).any(|(actual, expected)| {
             *actual == 0 || expected.is_some_and(|value| value != *actual)
@@ -820,7 +874,7 @@ fn validate_shape(shape: &[usize], expected: &[Option<usize>], name: &str) -> Re
     Ok(())
 }
 
-fn element_count(shape: &[usize]) -> Result<usize> {
+pub(crate) fn element_count(shape: &[usize]) -> Result<usize> {
     shape.iter().try_fold(1_usize, |product, dimension| {
         product
             .checked_mul(*dimension)
@@ -828,7 +882,7 @@ fn element_count(shape: &[usize]) -> Result<usize> {
     })
 }
 
-fn validate_file_record(file: &ArtifactFileV1) -> Result<()> {
+pub(crate) fn validate_file_record(file: &ArtifactFileV1) -> Result<()> {
     safe_relative_path(&file.path)?;
     require_sha256(&file.sha256, "artifact file sha256")?;
     if file.size_bytes == 0 {
@@ -837,7 +891,7 @@ fn validate_file_record(file: &ArtifactFileV1) -> Result<()> {
     Ok(())
 }
 
-fn verified_file(artifact_dir: &Path, file: &ArtifactFileV1) -> Result<PathBuf> {
+pub(crate) fn verified_file(artifact_dir: &Path, file: &ArtifactFileV1) -> Result<PathBuf> {
     validate_file_record(file)?;
     let path = resolved_artifact_path(artifact_dir, &safe_relative_path(&file.path)?)?;
     let metadata = fs::metadata(&path)?;
@@ -857,7 +911,7 @@ fn verified_file(artifact_dir: &Path, file: &ArtifactFileV1) -> Result<PathBuf> 
     Ok(path)
 }
 
-fn resolved_artifact_path(artifact_dir: &Path, relative: &Path) -> Result<PathBuf> {
+pub(crate) fn resolved_artifact_path(artifact_dir: &Path, relative: &Path) -> Result<PathBuf> {
     let root = fs::canonicalize(artifact_dir)?;
     let path = fs::canonicalize(artifact_dir.join(relative))?;
     if !path.starts_with(&root) || !path.is_file() {
@@ -898,7 +952,7 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("sha256:{}", hex::encode(digest.finalize())))
 }
 
-fn require_sha256(value: &str, field: &str) -> Result<()> {
+pub(crate) fn require_sha256(value: &str, field: &str) -> Result<()> {
     let digest = value.strip_prefix("sha256:").unwrap_or_default();
     if digest.len() != 64
         || !digest
@@ -921,14 +975,14 @@ fn stable_sigmoid(value: f32) -> f32 {
     }
 }
 
-fn require_non_empty(value: &str, field: &str) -> Result<()> {
+pub(crate) fn require_non_empty(value: &str, field: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(invalid(format!("{field} must not be empty")));
     }
     Ok(())
 }
 
-fn invalid(message: impl Into<String>) -> RuntimeError {
+pub(crate) fn invalid(message: impl Into<String>) -> RuntimeError {
     RuntimeError::InvalidArtifact(message.into())
 }
 

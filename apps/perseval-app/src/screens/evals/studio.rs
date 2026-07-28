@@ -102,6 +102,10 @@ impl QualityCheckStudio {
         self.reload(cx);
     }
 
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.request_generation = self.request_generation.wrapping_add(1);
         let generation = self.request_generation;
@@ -144,6 +148,12 @@ impl QualityCheckStudio {
                                 .quality_checks
                                 .first()
                                 .map(|check| check.config.evaluator_release_id.clone());
+                        }
+                        if this.preview.as_ref().is_some_and(|preview| {
+                            this.selected_release_id.as_deref()
+                                != Some(preview.evaluator_release_id.as_str())
+                        }) {
+                            this.preview = None;
                         }
                         if context.latest_context_release_id.is_none() {
                             this.notice = Some(
@@ -287,6 +297,7 @@ impl QualityCheckStudio {
                 match result {
                     Ok(release_id) => {
                         this.selected_release_id = Some(release_id.clone());
+                        this.preview = None;
                         this.notice = Some(format!(
                             "Quality check {} is ready. Preview the traces before running it.",
                             short_id(&release_id)
@@ -332,9 +343,19 @@ impl QualityCheckStudio {
                 this.busy = false;
                 match result {
                     Ok(preview) => {
-                        this.notice =
-                            Some("Preview ready. Perseval will recheck it before the run.".into());
-                        this.preview = Some(preview);
+                        if this.selected_release_id.as_deref()
+                            == Some(preview.evaluator_release_id.as_str())
+                        {
+                            this.notice =
+                                Some("Preview ready. Perseval will recheck it before the run.".into());
+                            this.preview = Some(preview);
+                        } else {
+                            this.preview = None;
+                            this.notice = Some(
+                                "The selected quality check changed. Preview its traces before running it."
+                                    .into(),
+                            );
+                        }
                     }
                     Err(error) => this.error = Some(error.to_string()),
                 }
@@ -353,6 +374,15 @@ impl QualityCheckStudio {
         else {
             return;
         };
+        if self.selected_release_id.as_deref() != Some(preview.evaluator_release_id.as_str()) {
+            self.preview = None;
+            self.error = Some(
+                "The trace preview belongs to a different quality check. Preview this check before running it."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         self.busy = true;
         self.error = None;
         self.notice = Some("Starting the quality check…".into());
@@ -794,7 +824,10 @@ impl QualityCheckStudio {
             .as_ref()
             .is_some_and(|policy| policy.enabled);
         let preview_enabled = !self.busy;
-        let run_enabled = !self.busy && self.preview.is_some();
+        let run_enabled = !self.busy
+            && self.preview.as_ref().is_some_and(|preview| {
+                self.selected_release_id.as_deref() == Some(preview.evaluator_release_id.as_str())
+            });
         let mut panel =
             div()
                 .p_5()
