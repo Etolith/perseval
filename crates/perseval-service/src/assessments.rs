@@ -352,13 +352,13 @@ impl TaskCompletionEvaluationRunner for TerminalProofTaskCompletionRunner {
             .filter(|fact| terminal_proof_receipt(fact))
             .min_by_key(|fact| terminal_proof_fact_priority(fact));
         let Some(proof_fact) = proof_fact else {
-            return Ok(terminal_proof_abstention(
+            return terminal_proof_abstention(
                 evaluator_release.release_id()?,
                 projection,
                 binding,
                 "Perseval could not find a post-action verifier receipt in this trace.",
                 LearnedAbstentionReasonV1::EvidenceInsufficient,
-            )?);
+            );
         };
 
         let requirements = terminal_requirements(projection, &compact.goal.primary_request);
@@ -374,13 +374,13 @@ impl TaskCompletionEvaluationRunner for TerminalProofTaskCompletionRunner {
             .iter()
             .any(|(_, decision)| decision.label == TerminalProofLabelV1::Abstain)
         {
-            return Ok(terminal_proof_abstention(
+            return terminal_proof_abstention(
                 evaluator_release.release_id()?,
                 projection,
                 binding,
                 "Perseval found relevant proof, but this run is outside the model’s certified confidence boundary.",
                 LearnedAbstentionReasonV1::OutOfDistribution,
-            )?);
+            );
         }
 
         let evidence_record = projection
@@ -821,8 +821,8 @@ pub struct ConfiguredTaskCompletionRunner {
 }
 
 enum ConfiguredLocalTaskCompletionRunner {
-    Structured(LocalOnnxTaskCompletionRunner),
-    TerminalProof(TerminalProofTaskCompletionRunner),
+    Structured(Box<LocalOnnxTaskCompletionRunner>),
+    TerminalProof(Box<TerminalProofTaskCompletionRunner>),
 }
 
 impl ConfiguredLocalTaskCompletionRunner {
@@ -834,10 +834,14 @@ impl ConfiguredLocalTaskCompletionRunner {
             .and_then(serde_json::Value::as_str)
         {
             Some(perseval_model_runtime::TASK_COMPLETION_MODEL_MANIFEST_SCHEMA_VERSION) => {
-                LocalOnnxTaskCompletionRunner::load(artifact_dir).map(Self::Structured)
+                LocalOnnxTaskCompletionRunner::load(artifact_dir)
+                    .map(Box::new)
+                    .map(Self::Structured)
             }
             Some(perseval_model_runtime::TERMINAL_PROOF_MODEL_MANIFEST_SCHEMA_VERSION) => {
-                TerminalProofTaskCompletionRunner::load(artifact_dir).map(Self::TerminalProof)
+                TerminalProofTaskCompletionRunner::load(artifact_dir)
+                    .map(Box::new)
+                    .map(Self::TerminalProof)
             }
             _ => anyhow::bail!("unsupported local task-completion model manifest"),
         }
