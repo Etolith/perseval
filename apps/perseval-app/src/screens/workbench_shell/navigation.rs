@@ -10,6 +10,9 @@ impl WorkbenchShell {
     }
 
     pub(super) fn open_activity(&mut self, activity: ActivityId, cx: &mut Context<Self>) {
+        if activity == ActivityId::Evals {
+            self.eval_review.update(cx, |evals, cx| evals.refresh(cx));
+        }
         let resource = match activity {
             ActivityId::Failures => EditorResource::FailureInbox,
             ActivityId::Runs => EditorResource::Runs,

@@ -1632,6 +1632,8 @@ impl SettingsScreen {
                 |catalog| {
                     if update_available {
                         format!("{} is available", catalog.release_version)
+                    } else if local_model.is_some() && self.managed_model_install.is_none() {
+                        "Public catalog checked".into()
                     } else {
                         "Up to date".into()
                     }
@@ -1703,7 +1705,7 @@ impl SettingsScreen {
         ))
         .child(notice(
             if local_model.is_some() {
-                "Development model"
+                "Local model ready"
             } else if matches!(
                 self.model_management_state,
                 ModelManagementState::Installing
@@ -1713,7 +1715,15 @@ impl SettingsScreen {
                 "Install once, then keep traces local"
             },
             if local_model.is_some() {
-                "Ready for local testing. This preview is not release-certified yet.".into()
+                local_model
+                    .as_ref()
+                    .and_then(|model| model.certification_scope.as_ref())
+                    .map_or_else(
+                        || "Ready for local testing. This model is not release-certified.".into(),
+                        |_| {
+                            "Certified for proof-bearing terminal, browser, and embodied runs. Other trace types are left undecided.".into()
+                        },
+                    )
             } else if matches!(
                 self.model_management_state,
                 ModelManagementState::Installing

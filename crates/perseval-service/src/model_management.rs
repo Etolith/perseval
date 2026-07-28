@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
-use perseval_model_runtime::{RuntimeError, TaskCompletionModelManifestV1, verify_artifact};
+use perseval_model_runtime::{RuntimeError, verify_supported_artifact};
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,11 @@ pub struct ManagedTaskCompletionModelV1 {
     pub channel: String,
     pub model_id: String,
     pub revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledTaskCompletionModelV1 {
+    pub model_id: String,
 }
 
 impl ManagedTaskCompletionModelV1 {
@@ -217,8 +222,8 @@ impl TaskCompletionModelManager {
         for file in &catalog.files {
             self.download_file(catalog, file, staging.path())?;
         }
-        let (manifest, _) = verify_artifact(staging.path())?;
-        if manifest.model_id != catalog.model_id {
+        let artifact = verify_supported_artifact(staging.path())?;
+        if artifact.model_id() != catalog.model_id {
             return Err(ModelManagementError::ModelIdMismatch);
         }
         write_install_receipt(staging.path(), catalog)?;
@@ -313,9 +318,11 @@ pub fn managed_model_root() -> Result<PathBuf, ModelManagementError> {
 
 pub fn inspect_managed_model(
     artifact_dir: &Path,
-) -> Result<TaskCompletionModelManifestV1, ModelManagementError> {
-    verify_artifact(artifact_dir)
-        .map(|(manifest, _)| manifest)
+) -> Result<InstalledTaskCompletionModelV1, ModelManagementError> {
+    verify_supported_artifact(artifact_dir)
+        .map(|artifact| InstalledTaskCompletionModelV1 {
+            model_id: artifact.model_id().into(),
+        })
         .map_err(ModelManagementError::RuntimeVerification)
 }
 
@@ -349,8 +356,8 @@ fn inspect_catalog_install(
     for file in &catalog.files {
         verify_file(artifact_dir, file)?;
     }
-    let (manifest, _) = verify_artifact(artifact_dir)?;
-    if manifest.model_id != catalog.model_id {
+    let artifact = verify_supported_artifact(artifact_dir)?;
+    if artifact.model_id() != catalog.model_id {
         return Err(ModelManagementError::ModelIdMismatch);
     }
     Ok(installed)

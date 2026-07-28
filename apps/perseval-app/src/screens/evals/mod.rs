@@ -133,6 +133,11 @@ impl EvalReviewScreen {
         self.reload(cx);
     }
 
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.studio.update(cx, |studio, cx| studio.refresh(cx));
+        self.reload(cx);
+    }
+
     pub(crate) fn show_queue(&mut self, cx: &mut Context<Self>) {
         self.view = EvalsView::EvalDrafts;
         self.selected = None;

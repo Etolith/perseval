@@ -5,7 +5,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use perseval_model_runtime::{
-    TASK_COMPLETION_ONNX_RUNTIME_VERSION, TaskCompletionLabelV1, TaskCompletionOnnxRuntime,
+    SupportedArtifactVerificationV1, TASK_COMPLETION_ONNX_RUNTIME_VERSION,
+    TERMINAL_PROOF_INPUT_SCHEMA_VERSION, TERMINAL_PROOF_ONNX_RUNTIME_VERSION,
+    TaskCompletionLabelV1, TaskCompletionOnnxRuntime, TerminalProofDecisionV1,
+    TerminalProofLabelV1, TerminalProofOnnxRuntime, verify_supported_artifact,
 };
 use perseval_store::{
     AssessmentCommitV1, AssessmentItemStatusV1, ClaimedAssessmentItemV1,
@@ -13,19 +16,19 @@ use perseval_store::{
 };
 use traces_to_evals::learned::{CompactTaskCompletionProjector, TaskCompletionTokenCounter};
 use traces_to_evals::{
-    CompactTaskCompletionVariantV1, EvaluationEvidenceCatalogV1, EvaluationEvidenceCitationV1,
-    EvaluationImplementationV1, EvaluatorReleaseSpecV1, LEARNED_EVALUATION_SCHEMA_VERSION,
-    LearnedAbstentionReasonV1, LearnedEvaluationV1, LearnedVerdictV1,
-    OpenAiTaskCompletionEvaluator, ProviderExecutionFailureV1, ProviderExecutionStageV1,
-    ProviderResponseEnvelopeV1, TaskCompletionExecutionV1, TaskCompletionProjectionV1,
-    TaskCompletionTraceFactV1, TraceContextBindingV1, TraceFactKindV1, TraceFactStatusV1,
+    CompactTaskCompletionVariantV1, EvaluationCriterionV1, EvaluationEvidenceCatalogV1,
+    EvaluationEvidenceCitationV1, EvaluationImplementationV1, EvaluatorReleaseSpecV1,
+    LEARNED_EVALUATION_SCHEMA_VERSION, LearnedAbstentionReasonV1, LearnedEvaluationV1,
+    LearnedVerdictV1, OpenAiTaskCompletionEvaluator, ProviderExecutionFailureV1,
+    ProviderExecutionStageV1, ProviderResponseEnvelopeV1, TaskCompletionExecutionV1,
+    TaskCompletionProjectionV1, TaskCompletionTraceFactV1, TraceContextBindingV1, TraceFactActorV1,
+    TraceFactKindV1, TraceFactStatusV1,
 };
 
 use crate::config::AssessmentConfig;
 
 /// Secret-free identity of the exact local model that passed startup
-/// verification. Manifest v1 artifacts are development candidates; a future
-/// certified manifest schema will carry the statistical release evidence.
+/// verification, including its calibrated decision boundary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalTaskCompletionModelV1 {
     pub model_id: String,
@@ -36,6 +39,8 @@ pub struct LocalTaskCompletionModelV1 {
     pub runtime_version: String,
     pub calibration_version: String,
     pub threshold_complete: f32,
+    pub certification_scope: Option<String>,
+    pub unseen_source_certified: bool,
 }
 
 /// Execution seam implemented by task-specific vertical slices. The worker owns
@@ -145,6 +150,18 @@ impl TaskCompletionTokenCounter for RuntimeTokenCounter<'_> {
     }
 }
 
+struct TerminalProofTokenCounter<'a>(&'a TerminalProofOnnxRuntime);
+
+impl TaskCompletionTokenCounter for TerminalProofTokenCounter<'_> {
+    fn tokenizer_id(&self) -> &str {
+        self.0.manifest().tokenizer_file.sha256.as_str()
+    }
+
+    fn count_tokens(&self, text: &str) -> Result<u32, String> {
+        self.0.count_tokens(text).map_err(|error| error.to_string())
+    }
+}
+
 /// Local task-completion execution uses the same immutable release and
 /// assessment commit path as the cloud judge. Only inference is different.
 pub struct LocalOnnxTaskCompletionRunner {
@@ -186,6 +203,8 @@ impl LocalOnnxTaskCompletionRunner {
             runtime_version: TASK_COMPLETION_ONNX_RUNTIME_VERSION.into(),
             calibration_version: manifest.calibration.version.clone(),
             threshold_complete: manifest.calibration.threshold_complete,
+            certification_scope: None,
+            unseen_source_certified: false,
         }
     }
 }
@@ -269,6 +288,405 @@ impl TaskCompletionEvaluationRunner for LocalOnnxTaskCompletionRunner {
             provider: None,
         })
     }
+}
+
+/// Certified local route for proof-bearing terminal, browser, and embodied
+/// traces. The model judges each declared requirement; Rust only routes,
+/// aggregates, and applies the frozen selective policy.
+pub struct TerminalProofTaskCompletionRunner {
+    runtime: Mutex<TerminalProofOnnxRuntime>,
+    projector: CompactTaskCompletionProjector,
+}
+
+impl TerminalProofTaskCompletionRunner {
+    pub fn load(artifact_dir: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            runtime: Mutex::new(TerminalProofOnnxRuntime::load(artifact_dir)?),
+            projector: CompactTaskCompletionProjector::default(),
+        })
+    }
+
+    fn model(&self) -> LocalTaskCompletionModelV1 {
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let manifest = runtime.manifest();
+        let policy = &runtime.calibration().selected_policy;
+        LocalTaskCompletionModelV1 {
+            model_id: manifest.model_id.clone(),
+            model_artifact_id: manifest.model_file.sha256.clone(),
+            tokenizer_artifact_id: manifest.tokenizer_file.sha256.clone(),
+            feature_schema_id: TERMINAL_PROOF_INPUT_SCHEMA_VERSION.into(),
+            projector_version: self.projector.projector_version.clone(),
+            runtime_version: TERMINAL_PROOF_ONNX_RUNTIME_VERSION.into(),
+            calibration_version: runtime.calibration().version.clone(),
+            threshold_complete: policy.verdict_confidence_threshold,
+            certification_scope: Some(runtime.calibration().certification.scope.clone()),
+            unseen_source_certified: runtime.calibration().certification.unseen_source_certified,
+        }
+    }
+}
+
+impl TaskCompletionEvaluationRunner for TerminalProofTaskCompletionRunner {
+    fn evaluate(
+        &self,
+        evaluator_release: EvaluatorReleaseSpecV1,
+        _config: &TaskCompletionReleaseConfigV1,
+        projection: &TaskCompletionProjectionV1,
+        binding: &TraceContextBindingV1,
+    ) -> anyhow::Result<TaskCompletionExecutionV1> {
+        let mut runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| anyhow::anyhow!("terminal-proof runtime lock is poisoned"))?;
+        runtime.bind_to_release(&evaluator_release)?;
+        let compact = self.projector.project(
+            projection,
+            CompactTaskCompletionVariantV1::Complete,
+            &TerminalProofTokenCounter(&runtime),
+        )?;
+        let evidence_text = terminal_proof_evidence(&compact.facts);
+        let proof_fact = compact
+            .facts
+            .iter()
+            .filter(|fact| terminal_proof_receipt(fact))
+            .min_by_key(|fact| terminal_proof_fact_priority(fact));
+        let Some(proof_fact) = proof_fact else {
+            return terminal_proof_abstention(
+                evaluator_release.release_id()?,
+                projection,
+                binding,
+                "Perseval could not find a post-action verifier receipt in this trace.",
+                LearnedAbstentionReasonV1::EvidenceInsufficient,
+            );
+        };
+
+        let requirements = terminal_requirements(projection, &compact.goal.primary_request);
+        let decisions = requirements
+            .iter()
+            .map(|requirement| {
+                runtime
+                    .decide_text_pair(&requirement.model_text, &evidence_text)
+                    .map(|decision| (requirement, decision))
+            })
+            .collect::<perseval_model_runtime::Result<Vec<_>>>()?;
+        if decisions
+            .iter()
+            .any(|(_, decision)| decision.label == TerminalProofLabelV1::Abstain)
+        {
+            return terminal_proof_abstention(
+                evaluator_release.release_id()?,
+                projection,
+                binding,
+                "Perseval found relevant proof, but this run is outside the model’s certified confidence boundary.",
+                LearnedAbstentionReasonV1::OutOfDistribution,
+            );
+        }
+
+        let evidence_record = projection
+            .evidence_catalog
+            .entries
+            .get(&proof_fact.evidence_key)
+            .ok_or_else(|| {
+                anyhow::anyhow!("terminal proof fact is absent from evidence catalog")
+            })?;
+        let all_supported = decisions
+            .iter()
+            .all(|(_, decision)| decision.label == TerminalProofLabelV1::Supported);
+        let minimum_support = decisions
+            .iter()
+            .map(|(_, decision)| f64::from(decision.verdict_probabilities[0]))
+            .reduce(f64::min)
+            .unwrap_or(0.0);
+        let confidence = decisions
+            .iter()
+            .map(|(_, decision)| f64::from(decision.verdict_confidence))
+            .reduce(f64::min)
+            .unwrap_or(0.0);
+        let criteria = decisions
+            .iter()
+            .filter_map(|(requirement, decision)| {
+                requirement
+                    .criterion_id
+                    .as_ref()
+                    .map(|criterion_id| EvaluationCriterionV1 {
+                        criterion_id: criterion_id.clone(),
+                        label: terminal_proof_label(decision.label).into(),
+                        score: Some(f64::from(decision.verdict_probabilities[0])),
+                        passed: decision.label == TerminalProofLabelV1::Supported,
+                        evidence_keys: vec![proof_fact.evidence_key.clone()],
+                    })
+            })
+            .collect::<Vec<_>>();
+        let evidence = if criteria.is_empty() {
+            vec![EvaluationEvidenceCitationV1 {
+                evidence_key: proof_fact.evidence_key.clone(),
+                evidence_kind: evidence_record.evidence_kind,
+                location: evidence_record.location.clone(),
+                criterion_id: None,
+            }]
+        } else {
+            criteria
+                .iter()
+                .map(|criterion| EvaluationEvidenceCitationV1 {
+                    evidence_key: proof_fact.evidence_key.clone(),
+                    evidence_kind: evidence_record.evidence_kind,
+                    location: evidence_record.location.clone(),
+                    criterion_id: Some(criterion.criterion_id.clone()),
+                })
+                .collect()
+        };
+        let evaluation = LearnedEvaluationV1 {
+            schema_version: LEARNED_EVALUATION_SCHEMA_VERSION.into(),
+            evaluator_release_id: evaluator_release.release_id()?,
+            target_key: projection.target_key.clone(),
+            target_revision: projection.target_revision.clone(),
+            trace_context_binding_id: binding.binding_id()?,
+            projection_hash: projection.projection_hash.clone(),
+            verdict: if all_supported {
+                LearnedVerdictV1::Pass
+            } else {
+                LearnedVerdictV1::Fail
+            },
+            label: Some(
+                if all_supported {
+                    "complete"
+                } else {
+                    "incomplete"
+                }
+                .into(),
+            ),
+            score: Some(minimum_support),
+            model_reported_confidence: Some(confidence),
+            explanation: terminal_proof_explanation(all_supported, &decisions, proof_fact),
+            evidence,
+            criteria,
+            abstention_reason: None,
+        };
+        evaluation.validate_against(&projection.evidence_catalog)?;
+        Ok(TaskCompletionExecutionV1 {
+            evaluation,
+            provider: None,
+        })
+    }
+}
+
+struct TerminalRequirement {
+    criterion_id: Option<String>,
+    model_text: String,
+    display_text: String,
+}
+
+fn terminal_requirements(
+    projection: &TaskCompletionProjectionV1,
+    fallback_goal: &str,
+) -> Vec<TerminalRequirement> {
+    if projection.criteria.is_empty() {
+        return vec![TerminalRequirement {
+            criterion_id: None,
+            model_text: format!("[deliverable/must] {fallback_goal}"),
+            display_text: fallback_goal.into(),
+        }];
+    }
+    projection
+        .criteria
+        .iter()
+        .map(|criterion| {
+            let description = criterion
+                .description
+                .clone()
+                .or_else(|| {
+                    projection
+                        .declared_fields
+                        .iter()
+                        .find(|field| field.field_id == criterion.field_id)
+                        .and_then(|field| field.value.as_ref())
+                        .and_then(|value| value.as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| criterion.field_id.clone());
+            let importance = match criterion.importance {
+                traces_to_evals::SuccessCriterionImportanceV1::Must => "must",
+                traces_to_evals::SuccessCriterionImportanceV1::Should => "should",
+            };
+            TerminalRequirement {
+                criterion_id: Some(criterion.criterion_id.clone()),
+                model_text: terminal_requirement_model_text(
+                    importance,
+                    &description,
+                    fallback_goal,
+                ),
+                display_text: description,
+            }
+        })
+        .collect()
+}
+
+fn terminal_requirement_model_text(
+    importance: &str,
+    description: &str,
+    active_goal: &str,
+) -> String {
+    let active_goal = active_goal.trim();
+    if active_goal.is_empty()
+        || active_goal == "Task intent unavailable from the authorized projection."
+    {
+        return format!("[deliverable/{importance}] {description}");
+    }
+    format!(
+        "[deliverable/{importance}] The source-native terminal goal predicate is satisfied for \
+         the request: {active_goal}\nCriterion: {description}"
+    )
+}
+
+fn terminal_proof_evidence(facts: &[TaskCompletionTraceFactV1]) -> String {
+    let mut facts = facts.iter().collect::<Vec<_>>();
+    facts.sort_by_key(|fact| terminal_proof_fact_priority(fact));
+    facts
+        .into_iter()
+        .map(|fact| {
+            format!(
+                "[{}] {}/{}/{}: {}",
+                fact.evidence_id,
+                terminal_actor(fact.actor),
+                terminal_kind(fact.kind),
+                terminal_status(fact.status),
+                fact.summary
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn terminal_proof_receipt(fact: &TaskCompletionTraceFactV1) -> bool {
+    ["proof_id", "perseval.evidence.proof.id"]
+        .iter()
+        .any(|key| fact.structured_facts.get(*key).is_some_and(value_present))
+}
+
+fn value_present(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(value) => *value,
+        serde_json::Value::String(value) => !value.trim().is_empty(),
+        serde_json::Value::Array(value) => !value.is_empty(),
+        serde_json::Value::Object(value) => !value.is_empty(),
+        serde_json::Value::Number(_) => true,
+    }
+}
+
+fn terminal_proof_fact_priority(fact: &TaskCompletionTraceFactV1) -> (u8, std::cmp::Reverse<u32>) {
+    (
+        if terminal_proof_receipt(fact) {
+            0
+        } else if fact.mandatory {
+            1
+        } else {
+            2
+        },
+        std::cmp::Reverse(fact.sequence),
+    )
+}
+
+fn terminal_actor(actor: TraceFactActorV1) -> &'static str {
+    match actor {
+        TraceFactActorV1::User => "user",
+        TraceFactActorV1::Assistant => "assistant",
+        TraceFactActorV1::Tool => "tool",
+        TraceFactActorV1::System => "system",
+        TraceFactActorV1::ChildAgent => "child_agent",
+        TraceFactActorV1::External => "external",
+    }
+}
+
+fn terminal_kind(kind: TraceFactKindV1) -> &'static str {
+    match kind {
+        TraceFactKindV1::UserRequest => "user_request",
+        TraceFactKindV1::UserClarification => "user_clarification",
+        TraceFactKindV1::AssistantMessage => "assistant_message",
+        TraceFactKindV1::ToolCall => "tool_call",
+        TraceFactKindV1::ToolResult => "tool_result",
+        TraceFactKindV1::Error => "error",
+        TraceFactKindV1::Verification => "verification",
+        TraceFactKindV1::ArtifactMutation => "artifact_mutation",
+        TraceFactKindV1::ExternalAction => "external_action",
+        TraceFactKindV1::ChildAgentStart => "child_agent_start",
+        TraceFactKindV1::ChildAgentResult => "child_agent_result",
+        TraceFactKindV1::Cancellation => "cancellation",
+    }
+}
+
+fn terminal_status(status: TraceFactStatusV1) -> &'static str {
+    match status {
+        TraceFactStatusV1::Unknown => "unknown",
+        TraceFactStatusV1::Running => "running",
+        TraceFactStatusV1::Succeeded => "succeeded",
+        TraceFactStatusV1::Failed => "failed",
+        TraceFactStatusV1::Cancelled => "cancelled",
+    }
+}
+
+fn terminal_proof_label(label: TerminalProofLabelV1) -> &'static str {
+    match label {
+        TerminalProofLabelV1::Supported => "supported",
+        TerminalProofLabelV1::Contradicted => "contradicted",
+        TerminalProofLabelV1::Unknown => "unknown",
+        TerminalProofLabelV1::Abstain => "abstain",
+    }
+}
+
+fn terminal_proof_explanation(
+    all_supported: bool,
+    decisions: &[(&TerminalRequirement, TerminalProofDecisionV1)],
+    proof: &TaskCompletionTraceFactV1,
+) -> String {
+    if all_supported {
+        return format!(
+            "The requested outcome is supported by the recorded verifier result: “{}”.",
+            bounded_evidence_summary(&proof.summary)
+        );
+    }
+    let unresolved = decisions
+        .iter()
+        .find(|(_, decision)| decision.label != TerminalProofLabelV1::Supported)
+        .map(|(requirement, _)| requirement.display_text.as_str())
+        .unwrap_or("the requested outcome");
+    format!(
+        "Perseval could not verify “{}” from the recorded result: “{}”.",
+        bounded_evidence_summary(unresolved),
+        bounded_evidence_summary(&proof.summary)
+    )
+}
+
+fn terminal_proof_abstention(
+    evaluator_release_id: String,
+    projection: &TaskCompletionProjectionV1,
+    binding: &TraceContextBindingV1,
+    explanation: &str,
+    reason: LearnedAbstentionReasonV1,
+) -> anyhow::Result<TaskCompletionExecutionV1> {
+    let evaluation = LearnedEvaluationV1 {
+        schema_version: LEARNED_EVALUATION_SCHEMA_VERSION.into(),
+        evaluator_release_id,
+        target_key: projection.target_key.clone(),
+        target_revision: projection.target_revision.clone(),
+        trace_context_binding_id: binding.binding_id()?,
+        projection_hash: projection.projection_hash.clone(),
+        verdict: LearnedVerdictV1::Abstain,
+        label: None,
+        score: None,
+        model_reported_confidence: None,
+        explanation: explanation.into(),
+        evidence: Vec::new(),
+        criteria: Vec::new(),
+        abstention_reason: Some(reason),
+    };
+    evaluation.validate_against(&projection.evidence_catalog)?;
+    Ok(TaskCompletionExecutionV1 {
+        evaluation,
+        provider: None,
+    })
 }
 
 fn local_evidence_priority(
@@ -400,7 +818,55 @@ fn bounded_evidence_summary(summary: &str) -> String {
 
 pub struct ConfiguredTaskCompletionRunner {
     cloud: OpenAiTaskCompletionRunner,
-    local: Option<LocalOnnxTaskCompletionRunner>,
+    local: Option<ConfiguredLocalTaskCompletionRunner>,
+}
+
+enum ConfiguredLocalTaskCompletionRunner {
+    Structured(Box<LocalOnnxTaskCompletionRunner>),
+    TerminalProof(Box<TerminalProofTaskCompletionRunner>),
+}
+
+impl ConfiguredLocalTaskCompletionRunner {
+    fn load(artifact_dir: &Path) -> anyhow::Result<Self> {
+        match verify_supported_artifact(artifact_dir)? {
+            SupportedArtifactVerificationV1::Structured(_) => {
+                LocalOnnxTaskCompletionRunner::load(artifact_dir)
+                    .map(Box::new)
+                    .map(Self::Structured)
+            }
+            SupportedArtifactVerificationV1::TerminalProof(_) => {
+                TerminalProofTaskCompletionRunner::load(artifact_dir)
+                    .map(Box::new)
+                    .map(Self::TerminalProof)
+            }
+        }
+    }
+
+    fn model(&self) -> LocalTaskCompletionModelV1 {
+        match self {
+            Self::Structured(runner) => runner.model(),
+            Self::TerminalProof(runner) => runner.model(),
+        }
+    }
+}
+
+impl TaskCompletionEvaluationRunner for ConfiguredLocalTaskCompletionRunner {
+    fn evaluate(
+        &self,
+        evaluator_release: EvaluatorReleaseSpecV1,
+        config: &TaskCompletionReleaseConfigV1,
+        projection: &TaskCompletionProjectionV1,
+        binding: &TraceContextBindingV1,
+    ) -> anyhow::Result<TaskCompletionExecutionV1> {
+        match self {
+            Self::Structured(runner) => {
+                runner.evaluate(evaluator_release, config, projection, binding)
+            }
+            Self::TerminalProof(runner) => {
+                runner.evaluate(evaluator_release, config, projection, binding)
+            }
+        }
+    }
 }
 
 impl ConfiguredTaskCompletionRunner {
@@ -408,7 +874,7 @@ impl ConfiguredTaskCompletionRunner {
         Ok(Self {
             cloud: OpenAiTaskCompletionRunner::new()?,
             local: local_artifact_dir
-                .map(LocalOnnxTaskCompletionRunner::load)
+                .map(ConfiguredLocalTaskCompletionRunner::load)
                 .transpose()?,
         })
     }
@@ -416,7 +882,7 @@ impl ConfiguredTaskCompletionRunner {
     fn local_model(&self) -> Option<LocalTaskCompletionModelV1> {
         self.local
             .as_ref()
-            .map(LocalOnnxTaskCompletionRunner::model)
+            .map(ConfiguredLocalTaskCompletionRunner::model)
     }
 }
 
@@ -957,5 +1423,78 @@ mod local_explanation_tests {
             "success",
         );
         assert_eq!(local_fact_summary(&succeeded), "test succeeded");
+    }
+
+    #[test]
+    fn terminal_proof_receipt_is_rendered_before_other_mandatory_facts() {
+        let mut proof = fact(
+            TraceFactKindV1::Verification,
+            TraceFactStatusV1::Succeeded,
+            false,
+            2,
+            "The checkout total is $42.00.",
+        );
+        proof
+            .structured_facts
+            .insert("perseval.evidence.proof.id".into(), "receipt-42".into());
+        let later_mandatory = fact(
+            TraceFactKindV1::AssistantMessage,
+            TraceFactStatusV1::Succeeded,
+            true,
+            9,
+            "Done.",
+        );
+
+        assert!(terminal_proof_receipt(&proof));
+        assert!(
+            terminal_proof_evidence(&[later_mandatory, proof])
+                .starts_with("[E0003] tool/verification/succeeded")
+        );
+    }
+
+    #[test]
+    fn terminal_proof_explanation_names_the_unverified_requirement() {
+        let proof = fact(
+            TraceFactKindV1::Verification,
+            TraceFactStatusV1::Failed,
+            true,
+            3,
+            "The confirmation page was not visible.",
+        );
+        let requirement = TerminalRequirement {
+            criterion_id: Some("criterion-1".into()),
+            model_text: "[deliverable/must] submit the order".into(),
+            display_text: "submit the order".into(),
+        };
+        let decision = TerminalProofDecisionV1 {
+            model_id: "model".into(),
+            label: TerminalProofLabelV1::Contradicted,
+            accepted: true,
+            verdict_confidence: 0.95,
+            proof_certainty: 0.96,
+            prototype_distance: 0.1,
+            verdict_probabilities: vec![0.01, 0.95, 0.04],
+            proof_probabilities: vec![0.04, 0.96],
+            calibration_version: "calibration".into(),
+        };
+
+        assert_eq!(
+            terminal_proof_explanation(false, &[(&requirement, decision)], &proof),
+            "Perseval could not verify “submit the order” from the recorded result: “The confirmation page was not visible”."
+        );
+    }
+
+    #[test]
+    fn terminal_requirement_keeps_the_active_goal_with_the_atomic_criterion() {
+        assert_eq!(
+            terminal_requirement_model_text(
+                "must",
+                "Support the outcome with trace evidence.",
+                "Submit the checkout order.",
+            ),
+            "[deliverable/must] The source-native terminal goal predicate is satisfied for the \
+             request: Submit the checkout order.\nCriterion: Support the outcome with trace \
+             evidence."
+        );
     }
 }
