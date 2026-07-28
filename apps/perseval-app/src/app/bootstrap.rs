@@ -1,13 +1,15 @@
 use std::time::Instant;
 
 use gpui::{
-    App, AppContext, Application, Focusable, KeyBinding, Menu, MenuItem, QuitMode, actions,
+    App, AppContext, Application, Context, Focusable, FontWeight, IntoElement, KeyBinding, Menu,
+    MenuItem, QuitMode, Render, Role, Window, actions, div, prelude::*, px,
 };
 use perseval_service::{PersevalConfigV1, ServiceRuntime};
 
 use super::runtime_mode::RuntimeMode;
 use super::window::workbench_window;
 use crate::components::init_text_input;
+use crate::design::Theme;
 use crate::screens::failure_inbox::init_key_bindings as init_failure_inbox_key_bindings;
 use crate::screens::trace_fixture::{Workbench as TraceFixtureWorkbench, WorkbenchSettings};
 use crate::screens::workbench_shell::{WorkbenchShell, init_key_bindings};
@@ -15,6 +17,86 @@ use crate::screens::workbench_shell::{WorkbenchShell, init_key_bindings};
 const PROFILE_STARTUP_ENV: &str = "PERSEVAL_PROFILE_STARTUP";
 
 actions!(perseval_app, [Quit]);
+
+struct StartupErrorScreen {
+    title: &'static str,
+    guidance: &'static str,
+    detail: String,
+}
+
+impl StartupErrorScreen {
+    fn new(title: &'static str, guidance: &'static str, detail: String) -> Self {
+        Self {
+            title,
+            guidance,
+            detail,
+        }
+    }
+}
+
+impl Render for StartupErrorScreen {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let accessible_summary = format!(
+            "Startup blocked. {}. {} Technical detail: {}",
+            self.title, self.guidance, self.detail
+        );
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(Theme::BG)
+            .p_8()
+            .child(
+                div()
+                    .id("startup-error")
+                    .role(Role::Alert)
+                    .aria_label(accessible_summary)
+                    .tab_index(0)
+                    .w_full()
+                    .max_w(px(620.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(Theme::BORDER)
+                    .bg(Theme::PANEL)
+                    .p_8()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Theme::RED)
+                            .child("Startup blocked"),
+                    )
+                    .child(
+                        div()
+                            .mt_3()
+                            .text_2xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Theme::TEXT)
+                            .child(self.title),
+                    )
+                    .child(
+                        div()
+                            .mt_3()
+                            .text_sm()
+                            .text_color(Theme::MUTED)
+                            .child(self.guidance),
+                    )
+                    .child(
+                        div()
+                            .mt_5()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(Theme::BORDER)
+                            .bg(Theme::BG)
+                            .p_3()
+                            .text_xs()
+                            .text_color(Theme::DIM)
+                            .child(self.detail.clone()),
+                    ),
+            )
+    }
+}
 
 fn application() -> Application {
     gpui_platform::application()
@@ -72,9 +154,31 @@ impl PersevalApp {
     }
 
     fn run_live(self) {
-        let config = PersevalConfigV1::load().expect("load Perseval configuration");
+        let config = match PersevalConfigV1::load() {
+            Ok(config) => config,
+            Err(error) => {
+                self.run_startup_error(
+                    "Perseval couldn’t load its settings",
+                    "Quit Perseval, correct the reported configuration or environment override, \
+                     then reopen the app.",
+                    error.to_string(),
+                );
+                return;
+            }
+        };
         let shell_config = config.clone();
-        let runtime = ServiceRuntime::start_embedded(config).expect("start Perseval service");
+        let runtime = match ServiceRuntime::start_embedded(config) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                self.run_startup_error(
+                    "Perseval couldn’t open this workspace",
+                    "Another Perseval process may be using it. Stop any Perseval MCP connection \
+                     or other copy of Perseval, then reopen the app.",
+                    error.to_string(),
+                );
+                return;
+            }
+        };
         let mcp_workspace =
             perseval_mcp::ipc::McpWorkspaceServer::start(&shell_config, runtime.clone())
                 .map_err(|error| eprintln!("perseval: MCP workspace service unavailable: {error}"))
@@ -110,6 +214,18 @@ impl PersevalApp {
             mcp_workspace.shutdown();
         }
         runtime_for_window.shutdown();
+    }
+
+    fn run_startup_error(self, title: &'static str, guidance: &'static str, detail: String) {
+        eprintln!("perseval: startup failed: {detail}");
+        application().run(move |cx: &mut App| {
+            init_app_lifecycle(cx);
+            cx.open_window(workbench_window("Perseval — Startup blocked"), |_, cx| {
+                cx.new(move |_| StartupErrorScreen::new(title, guidance, detail))
+            })
+            .expect("open Perseval startup error window");
+            cx.activate(true);
+        });
     }
 }
 
