@@ -47,7 +47,7 @@ tokio = { version = "1", features = ["io-std", "macros", "net", "rt-multi-thread
 toml = "1.1"
 tower = "0.5"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
-traceeval-contracts = { git = "https://github.com/Etolith/traces-to-evals", rev = "68637e5fbae997997a0a1e161b73b5ccd623339c" }
-traces-to-evals = { git = "https://github.com/Etolith/traces-to-evals", rev = "68637e5fbae997997a0a1e161b73b5ccd623339c" }
+traceeval-contracts = { git = "https://github.com/Etolith/traces-to-evals", rev = "81bb5f00df3371494714a9012b62a22c11303aef" }
+traces-to-evals = { git = "https://github.com/Etolith/traces-to-evals", rev = "81bb5f00df3371494714a9012b62a22c11303aef" }
 unicode-segmentation = "1.12"
 zstd = "0.13"

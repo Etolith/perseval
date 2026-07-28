@@ -5,9 +5,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use perseval_model_runtime::{
-    TASK_COMPLETION_ONNX_RUNTIME_VERSION, TERMINAL_PROOF_INPUT_SCHEMA_VERSION,
-    TERMINAL_PROOF_ONNX_RUNTIME_VERSION, TaskCompletionLabelV1, TaskCompletionOnnxRuntime,
-    TerminalProofDecisionV1, TerminalProofLabelV1, TerminalProofOnnxRuntime,
+    SupportedArtifactVerificationV1, TASK_COMPLETION_ONNX_RUNTIME_VERSION,
+    TERMINAL_PROOF_INPUT_SCHEMA_VERSION, TERMINAL_PROOF_ONNX_RUNTIME_VERSION,
+    TaskCompletionLabelV1, TaskCompletionOnnxRuntime, TerminalProofDecisionV1,
+    TerminalProofLabelV1, TerminalProofOnnxRuntime, verify_supported_artifact,
 };
 use perseval_store::{
     AssessmentCommitV1, AssessmentItemStatusV1, ClaimedAssessmentItemV1,
@@ -827,23 +828,17 @@ enum ConfiguredLocalTaskCompletionRunner {
 
 impl ConfiguredLocalTaskCompletionRunner {
     fn load(artifact_dir: &Path) -> anyhow::Result<Self> {
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(artifact_dir.join("manifest.json"))?)?;
-        match manifest
-            .get("schema_version")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some(perseval_model_runtime::TASK_COMPLETION_MODEL_MANIFEST_SCHEMA_VERSION) => {
+        match verify_supported_artifact(artifact_dir)? {
+            SupportedArtifactVerificationV1::Structured(_) => {
                 LocalOnnxTaskCompletionRunner::load(artifact_dir)
                     .map(Box::new)
                     .map(Self::Structured)
             }
-            Some(perseval_model_runtime::TERMINAL_PROOF_MODEL_MANIFEST_SCHEMA_VERSION) => {
+            SupportedArtifactVerificationV1::TerminalProof(_) => {
                 TerminalProofTaskCompletionRunner::load(artifact_dir)
                     .map(Box::new)
                     .map(Self::TerminalProof)
             }
-            _ => anyhow::bail!("unsupported local task-completion model manifest"),
         }
     }
 

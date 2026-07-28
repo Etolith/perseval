@@ -1621,10 +1621,9 @@ impl SettingsScreen {
             |_| "Ready on this Mac".into(),
         );
         let update_available = self.model_catalog.as_ref().is_some_and(|catalog| {
-            self.managed_model_install.as_ref().map_or_else(
-                || local_model.is_none(),
-                |installed| !installed.matches_catalog(catalog),
-            )
+            self.managed_model_install
+                .as_ref()
+                .is_none_or(|installed| !installed.matches_catalog(catalog))
         });
         let management_status = match &self.model_management_state {
             ModelManagementState::Checking => "Checking for an available model…".into(),
