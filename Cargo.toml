@@ -20,7 +20,7 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 async-channel = "2.5"
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 directories = "6"
 duckdb = { version = "~1.10504.0", features = ["bundled"] }
 flate2 = "1"
