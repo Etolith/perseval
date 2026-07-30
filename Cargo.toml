@@ -28,7 +28,7 @@ gpui = { git = "https://github.com/gpui-ce/gpui-ce", rev = "20340e14874a3b55122e
 gpui_platform = { git = "https://github.com/gpui-ce/gpui-ce", rev = "20340e14874a3b55122e5cb2aa0d023874e08b2d", package = "gpui_platform", features = ["font-kit"] }
 hex = "0.4"
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "trace", "with-serde"] }
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "tls-rustls", "api-24"] }
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "tls-rustls", "api-24"] }
 perseval-ingest = { path = "crates/perseval-ingest" }
 perseval-model-runtime = { path = "crates/perseval-model-runtime" }
 perseval-service = { path = "crates/perseval-service" }
